@@ -1462,6 +1462,116 @@ function Toast({ message, type }) {
   );
 }
 
+// ---- 작품 사진 첨부 (집중브리핑용) ----
+const MAX_FOCUSED_PHOTOS = 8;
+// 이미지 파일/캡쳐를 가로 1400px 이하 JPEG로 줄여 data URL로 만든다 (저장 용량을 줄이기 위함)
+function compressImageToDataUrl(file, maxW = 1400, quality = 0.82) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const scale = Math.min(1, maxW / img.width);
+        const c = document.createElement("canvas");
+        c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
+        const ctx = c.getContext("2d");
+        ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, c.width, c.height);
+        ctx.drawImage(img, 0, 0, c.width, c.height);
+        URL.revokeObjectURL(url);
+        resolve(c.toDataURL("image/jpeg", quality));
+      } catch (e) { URL.revokeObjectURL(url); reject(e); }
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("이미지를 읽을 수 없습니다.")); };
+    img.src = url;
+  });
+}
+// 사진 한 장을 클립보드에 이미지로 복사 (홈페이지 편집기에 바로 붙여넣기 용)
+async function copyPhotoToClipboard(src) {
+  const blob = await new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => { const c = document.createElement("canvas"); c.width = img.width; c.height = img.height; c.getContext("2d").drawImage(img, 0, 0); c.toBlob(b => b ? resolve(b) : reject(new Error("변환 실패")), "image/png"); };
+    img.onerror = () => reject(new Error("이미지를 읽을 수 없습니다."));
+    img.src = src;
+  });
+  await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+}
+const escapeHtml = (t) => String(t == null ? "" : t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+// 제목 + 사진 + 항목들을 글/HTML 두 가지로 한 번에 복사 (붙여넣는 곳이 사진을 받으면 사진까지 들어감)
+async function copyBriefingWithPhotos({ title, keywords, photos }) {
+  const text = `${title}\n\n` + keywords.map((k, i) => `${i + 1}. ${k.label}\n${k.content || ""}`).join("\n\n");
+  const html = `<div><p><b>${escapeHtml(title)}</b></p>`
+    + (photos || []).map(ph => `<p><img src="${ph.src}" style="max-width:100%;" /></p>`).join("")
+    + keywords.map((k, i) => `<p><b>${i + 1}. ${escapeHtml(k.label)}</b><br>${escapeHtml(k.content || "").replace(/\n/g, "<br>")}</p>`).join("")
+    + `</div>`;
+  if (photos && photos.length && window.ClipboardItem) {
+    await navigator.clipboard.write([new ClipboardItem({ "text/plain": new Blob([text], { type: "text/plain" }), "text/html": new Blob([html], { type: "text/html" }) })]);
+  } else {
+    await navigator.clipboard.writeText(text);
+  }
+}
+// 작품 사진 올리는 칸: 캡쳐 붙여넣기(Cmd+V) / 파일 선택 / 끌어다 놓기
+function PhotoAttachBox({ photos, onChange, notify }) {
+  const [busy, setBusy] = useState(false);
+  const [over, setOver] = useState(false);
+  const addFiles = async (files) => {
+    const imgs = Array.from(files || []).filter(f => f && f.type && f.type.startsWith("image/"));
+    if (!imgs.length) return;
+    const room = MAX_FOCUSED_PHOTOS - photos.length;
+    if (room <= 0) { notify(`사진은 최대 ${MAX_FOCUSED_PHOTOS}장까지 넣을 수 있습니다.`, "error"); return; }
+    setBusy(true);
+    try {
+      const added = [];
+      for (const f of imgs.slice(0, room)) added.push({ id: uid(), src: await compressImageToDataUrl(f) });
+      onChange([...photos, ...added]);
+      if (imgs.length > room) notify(`최대 ${MAX_FOCUSED_PHOTOS}장이라 ${room}장만 넣었습니다.`, "error");
+    } catch { notify("사진을 불러오지 못했습니다.", "error"); }
+    setBusy(false);
+  };
+  const onPaste = (e) => {
+    const files = Array.from(e.clipboardData?.items || []).filter(it => it.kind === "file" && it.type.startsWith("image/")).map(it => it.getAsFile());
+    if (files.length) { e.preventDefault(); addFiles(files); }
+  };
+  const move = (i, d) => { const j = i + d; if (j < 0 || j >= photos.length) return; const next = [...photos]; [next[i], next[j]] = [next[j], next[i]]; onChange(next); };
+  return (
+    <div
+      tabIndex={0} onPaste={onPaste}
+      onDragOver={e => { e.preventDefault(); setOver(true); }} onDragLeave={() => setOver(false)}
+      onDrop={e => { e.preventDefault(); setOver(false); addFiles(e.dataTransfer.files); }}
+      className={`rounded-lg border border-dashed p-3 outline-none ${over ? "border-blue-400 bg-blue-50" : "border-slate-300 bg-slate-50/60"} focus:border-blue-400`}
+    >
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <div>
+          <div className="text-xs font-semibold text-slate-700">작품 사진 (선택) · {photos.length}/{MAX_FOCUSED_PHOTOS}</div>
+          <div className="text-[11px] text-slate-400 mt-0.5">이 칸을 클릭한 뒤 캡쳐를 붙여넣거나(Cmd+V / Ctrl+V), 파일을 끌어다 놓거나, 오른쪽 버튼으로 고르세요.</div>
+        </div>
+        <label className="text-xs text-slate-600 border border-slate-200 bg-white rounded-lg px-3 py-1.5 cursor-pointer hover:bg-slate-50 shrink-0">
+          {busy ? "불러오는 중..." : "사진 고르기"}
+          <input type="file" accept="image/*" multiple className="hidden" onChange={e => { addFiles(e.target.files); e.target.value = ""; }} />
+        </label>
+      </div>
+      {photos.length > 0 && (
+        <div className="grid grid-cols-2 gap-2 mt-3">
+          {photos.map((ph, i) => (
+            <div key={ph.id} className="relative border border-slate-200 rounded-md bg-white overflow-hidden">
+              <img src={ph.src} alt={`작품 사진 ${i + 1}`} className="w-full h-auto block" />
+              <div className="flex items-center justify-between gap-1 px-1.5 py-1 bg-white border-t border-slate-100 text-[11px] text-slate-500">
+                <span>
+                  <button onClick={() => move(i, -1)} disabled={i === 0} className="px-1 hover:text-blue-900 disabled:opacity-30" title="앞으로">◀</button>
+                  <button onClick={() => move(i, 1)} disabled={i === photos.length - 1} className="px-1 hover:text-blue-900 disabled:opacity-30" title="뒤로">▶</button>
+                </span>
+                <span className="flex items-center gap-2">
+                  <button onClick={async () => { try { await copyPhotoToClipboard(ph.src); notify("사진을 복사했습니다."); } catch { notify("사진 복사에 실패했습니다.", "error"); } }} className="hover:text-blue-900">이미지 복사</button>
+                  <button onClick={() => onChange(photos.filter(x => x.id !== ph.id))} className="text-red-400 hover:text-red-600">삭제</button>
+                </span>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function AutoTextarea({ value, onChange, placeholder, disabled, minRows = 2, className = "" }) {
   const ref = useRef(null);
   useEffect(() => {
@@ -4127,19 +4237,19 @@ function DailyBriefingPanel({ child, slot, date, setDate, briefings, references,
 
   const saveFocused = () => {
     if (!focusedDraft) return;
-    onSaveFocusedDeep(child, focusedDraft.batch, focusedDraft.keywords);
+    onSaveFocusedDeep(child, focusedDraft.batch, focusedDraft.keywords, focusedDraft.photos || []);
     notify("집중브리핑이 저장되었습니다. 아래 타임라인에서 확인할 수 있습니다.");
     setFocusedDraft(null);
     setFocusedPendingRegen(null);
     setFocusedInstructions({});
   };
 
+  const setFocusedPhotos = (photos) => setFocusedDraft(f => ({ ...f, photos }));
   const copyFocusedAll = async () => {
     if (!focusedDraft) return;
-    const text = focusedDraft.keywords.map((k, i) => `${i + 1}. ${k.label}\n${k.content || ""}`).join("\n\n");
     try {
-      await navigator.clipboard.writeText(`${child.name} 학생 집중브리핑\n\n` + text);
-      notify("전체 내용을 클립보드에 복사했습니다.");
+      await copyBriefingWithPhotos({ title: `${child.name} 학생 집중브리핑`, keywords: focusedDraft.keywords, photos: focusedDraft.photos || [] });
+      notify((focusedDraft.photos || []).length ? "글과 사진을 함께 복사했습니다. 붙여넣은 곳에 사진이 안 보이면 사진별 '이미지 복사'를 써주세요." : "전체 내용을 클립보드에 복사했습니다.");
     } catch { notify("복사에 실패했습니다.", "error"); }
   };
 
@@ -4358,6 +4468,11 @@ function DailyBriefingPanel({ child, slot, date, setDate, briefings, references,
               {open && (
                 <div className="px-3 pb-3 text-xs text-slate-600 space-y-2 border-t border-amber-100 pt-2">
                   {/* 대제목은 한 줄로 따로, 본문은 그 아래 줄에, 항목 사이는 한 줄 띄워서 구분합니다 (본사 홈페이지에 복사·붙여넣기 할 때 구분되도록) */}
+                  {(d.photos || []).length > 0 && (
+                    <div className="space-y-2 mb-3">
+                      {d.photos.map((ph, i) => <img key={ph.id || i} src={ph.src} alt={`작품 사진 ${i + 1}`} className="w-full h-auto block rounded-md border border-slate-100" />)}
+                    </div>
+                  )}
                   <div className="space-y-4">
                     {d.keywordSections
                       ? d.keywordSections.map(k => (
@@ -4456,6 +4571,7 @@ function DailyBriefingPanel({ child, slot, date, setDate, briefings, references,
             <div className="flex-1 overflow-y-auto px-6 py-4" style={{ minHeight: 0 }}>
               {focusedViewMode === "edit" ? (
                 <div className="space-y-4">
+                  <PhotoAttachBox photos={focusedDraft.photos || []} onChange={setFocusedPhotos} notify={notify} />
                   {focusedDraft.keywords.map((k, i) => (
                     <div key={k.id}>
                       <div className="flex items-start justify-between gap-2 mb-1">
@@ -4501,6 +4617,11 @@ function DailyBriefingPanel({ child, slot, date, setDate, briefings, references,
                     <div className="font-bold text-slate-800">{child.name} 학생 집중브리핑</div>
                     <div className="text-xs text-slate-400 mt-1">참고한 수업기록: {focusedDraft.batch.map(b => formatDate(b.date)).join(", ")}</div>
                   </div>
+                  {(focusedDraft.photos || []).length > 0 && (
+                    <div className="space-y-2">
+                      {focusedDraft.photos.map((ph, i) => <img key={ph.id} src={ph.src} alt={`작품 사진 ${i + 1}`} className="w-full h-auto block rounded-md border border-slate-100" />)}
+                    </div>
+                  )}
                   {focusedDraft.keywords.map((k, i) => (
                     <div key={k.id}>
                       <div className="font-semibold text-slate-800 text-sm mb-1">{i + 1}. {k.label}</div>
@@ -5237,10 +5358,10 @@ function App() {
   // 수업 기록 화면에서 교사가 직접 고른 기록으로 만드는 "집중브리핑" 저장
   // (자동 4회 누적 규칙과 별개로, 원하는 기록만 골라 바로 작성/저장할 수 있습니다)
   // keywordSections: [{id, label, content}] 형태의 새 키워드 방식 결과를 받아 저장합니다.
-  const saveFocusedDeepBriefing = (child, batch, keywordSections) => {
+  const saveFocusedDeepBriefing = (child, batch, keywordSections, photos = []) => {
     const newDeep = {
       id: uid(), childId: child.id, sourceBriefingIds: batch.map(b => b.id), status: "draft",
-      keywordSections, appliedReferences: references, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+      keywordSections, ...(photos.length ? { photos } : {}), appliedReferences: references, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
       ...(latestBatchDate(batch) ? { date: latestBatchDate(batch) } : {}),
     };
     updateDeep([...deepBriefings, newDeep]);
