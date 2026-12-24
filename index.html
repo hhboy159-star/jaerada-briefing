@@ -3584,6 +3584,11 @@ function DeepBriefingReview({ deep, child, allDeepForChild, references, sourceBr
           </div>
         )}
 
+        {(deep.photos || []).length > 0 && (
+          <div className={`briefing-photos ${deep.photos.length === 1 ? "one" : ""}`}>
+            {deep.photos.map((ph, i) => <img key={ph.id || i} src={ph.src} alt={`작품 사진 ${i + 1}`} />)}
+          </div>
+        )}
         <div className="space-y-4 mt-3 print:space-y-2">
           {isNewFormat ? (
             localKeywords.map((k, i) => (
@@ -5525,12 +5530,20 @@ function App() {
   if (!session) return <LoginScreen accounts={accounts} onLogin={handleLogin} />;
 
   return (
-    <div style={{ display: "flex", height: "100vh", width: "100%", overflow: "hidden" }} className="bg-slate-50 text-slate-800 font-sans">
+    <div style={{ display: "flex", height: "100vh", width: "100%", overflow: "hidden" }} className="app-shell bg-slate-50 print:bg-white text-slate-800 font-sans">
       <style>{`
+        .briefing-photos { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 12px 0; }
+        .briefing-photos.one { grid-template-columns: 1fr; }
+        .briefing-photos img { display: block; width: 100%; height: auto; max-height: 420px; object-fit: contain; border-radius: 6px; }
         @media print {
+          .briefing-photos { gap: 4mm; margin: 3mm 0; }
+          .briefing-photos img { max-height: 62mm; break-inside: avoid; border-radius: 0; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+          .briefing-photos.one img { max-height: 95mm; }
           @page { size: A4; margin: 12mm; }
           .print\\:hidden { display: none !important; }
           body { background: white; font-size: 10.5pt; }
+          /* 화면 높이에 맞춰 잘리지 않고, 내용이 길면 다음 쪽으로 이어지게 */
+          html, body, #root, .app-shell, .app-shell > div:has(.print-area), .app-shell div:has(> .print-area) { display: block !important; height: auto !important; max-height: none !important; overflow: visible !important; }
           .print-area { max-width: none !important; padding: 0 !important; margin: 0 !important; }
         }
       `}</style>
