@@ -277,6 +277,43 @@ async function loadKeyStrict(key) {
   return rows.length ? rows[0].value : undefined; // undefined = 서버에 진짜로 값이 없음
 }
 
+// saveKey와 달리 저장에 실패하면 예외를 던집니다 (결석·휴강처럼 저장 여부가 중요한 값에 사용).
+async function saveKeyStrict(key, value) {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/app_kv`, {
+    method: "POST",
+    headers: { apikey: SUPABASE_ANON_KEY, "Content-Type": "application/json", Prefer: "resolution=merge-duplicates" },
+    body: JSON.stringify({ key, value, updated_at: new Date().toISOString() }),
+  });
+  if (!res.ok) throw new Error(`Supabase 저장 오류 (${key}): ${res.status}`);
+}
+
+/* ---------------------------------------------------------
+   아이별 휴강 (app_pauses)
+   { id, childId, start, end, closed, createdAt, updatedAt }
+   - closed=false : 휴강 중. end는 "예정 종료일"(안내용)이며, 체크를 풀 때까지 계속 휴강입니다.
+   - closed=true  : 해제된 휴강. start~end 기간의 휴강 기록으로만 남습니다.
+--------------------------------------------------------- */
+function findPause(pauses, childId, date) {
+  return (pauses || []).find(p => p.childId === childId && date >= p.start && (!p.closed || date <= p.end)) || null;
+}
+// 휴강 기간을 아이의 수업 요일마다 '휴강' 출결로 펼쳐, 대시보드 집계에서 자동으로 빠지게 합니다.
+// 화면 계산용이며 서버에는 저장하지 않습니다.
+function expandPauses(pauses, schedule, briefings) {
+  const out = [];
+  const horizon = addDays(todayISO(), 366);
+  (pauses || []).forEach(p => {
+    const slots = schedule.filter(s => s.childIds.includes(p.childId));
+    if (slots.length === 0) return;
+    const doneDates = new Set(briefings.filter(b => b.childId === p.childId && b.status === "completed" && !b.isMakeup).map(b => b.date));
+    const last = p.closed ? p.end : horizon;
+    for (let d = p.start; d <= last; d = addDays(d, 1)) {
+      const slot = slots.find(s => s.day === dayFromDate(d));
+      if (slot && !doneDates.has(d)) out.push({ id: `${p.id}-${d}`, childId: p.childId, date: d, day: slot.day, slotId: slot.id, type: "cancelled", auto: true });
+    }
+  });
+  return out;
+}
+
 /* ---------------------------------------------------------
    로그인 계정 / 비밀번호 해시
    (참고: 이 앱은 별도 서버 인증이 없는 프로토타입입니다.
@@ -2865,7 +2902,7 @@ function QualityCheckPanel({ testMode, references, notify }) {
 /* ---------------------------------------------------------
    기존 모달형 일일 브리핑 작성 (아이 상세 페이지용, 자유 입력)
 --------------------------------------------------------- */
-function DailyBriefingForm({ child, editing, onCancel, onSave, testMode, notify }) {
+function DailyBriefingForm({ pauses, child, editing, onCancel, onSave, testMode, notify }) {
   const draftKey = `draft:${child.id}:${editing ? editing.id : "adhoc"}`;
   const [form, setForm] = useState(editing || { date: todayISO(), topic: "", teacherSummary: "", antecedent: "", behavior: "", consequence: "" });
   const [savedNote, setSavedNote] = useState("");
@@ -2884,6 +2921,7 @@ function DailyBriefingForm({ child, editing, onCancel, onSave, testMode, notify 
     timer.current = setTimeout(async () => { await saveKey(draftKey, next, false); setSavedNote("자동 임시저장됨 · " + new Date().toLocaleTimeString("ko-KR")); }, 900);
   };
   const submit = async () => {
+    if ((!editing || form.date !== editing.date) && findPause(pauses, child.id, form.date)) { notify?.("그 날짜는 휴강 기간입니다. 수업 기록 화면에서 휴강 체크를 먼저 풀어주세요.", "error"); return; }
     if (!form.topic) { notify?.("수업 주제를 입력해주세요.", "error"); return; }
     setBusy(true);
     let parentSummary = editing?.parentSummary || "";
@@ -2947,7 +2985,7 @@ function DailyBriefingForm({ child, editing, onCancel, onSave, testMode, notify 
 /* ---------------------------------------------------------
    아이 상세 페이지
 --------------------------------------------------------- */
-function ChildDetail({ child, schedule, teachers, briefings, deepBriefings, role, generating, onUpdateChild, onWithdrawChild, onReinstateChild, onAddBriefing, onUpdateBriefing, onDeleteBriefing, onGenerateDeep, onEnsureSlot, setView, setSelectedDeepId, testMode, notify }) {
+function ChildDetail({ pauses, child, schedule, teachers, briefings, deepBriefings, role, generating, onUpdateChild, onWithdrawChild, onReinstateChild, onAddBriefing, onUpdateBriefing, onDeleteBriefing, onGenerateDeep, onEnsureSlot, setView, setSelectedDeepId, testMode, notify }) {
   const [tab, setTab] = useState("timeline");
   const [showForm, setShowForm] = useState(false);
   const [editingBriefing, setEditingBriefing] = useState(null);
@@ -3193,7 +3231,7 @@ function ChildDetail({ child, schedule, teachers, briefings, deepBriefings, role
       )}
 
       {showForm && (
-        <DailyBriefingForm child={child} editing={editingBriefing} onCancel={() => setShowForm(false)} testMode={testMode} notify={notify}
+        <DailyBriefingForm pauses={pauses} child={child} editing={editingBriefing} onCancel={() => setShowForm(false)} testMode={testMode} notify={notify}
           onSave={(data) => { if (editingBriefing) onUpdateBriefing({ ...editingBriefing, ...data }); else onAddBriefing({ id: uid(), childId: child.id, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), ...data }); setShowForm(false); }} />
       )}
       {editingInfo && (
@@ -3913,7 +3951,7 @@ function StatusIcon({ status }) {
   return <FileText className="w-3.5 h-3.5 text-slate-300" />;
 }
 
-function ScheduleTree({ schedule, children, teachers = [], classFilter, briefings, attendance, draftIndex, role, teacherName, date, selectedChildId, onSelect, target, onManage }) {
+function ScheduleTree({ pauses, schedule, children, teachers = [], classFilter, briefings, attendance, draftIndex, role, teacherName, date, selectedChildId, onSelect, target, onManage }) {
   const [expandedDays, setExpandedDays] = useState(() => new Set(target ? [target.day] : [DAYS[0]]));
   const [expandedSlots, setExpandedSlots] = useState(() => new Set(target ? [target.slotId] : []));
   const childById = Object.fromEntries(children.map(c => [c.id, c]));
@@ -3950,6 +3988,7 @@ function ScheduleTree({ schedule, children, teachers = [], classFilter, briefing
                   const open = expandedSlots.has(slot.id);
                   const relevant = slot.childIds.filter(cid => childStatus(cid, date, briefings, attendance, draftIndex) !== "cancelled" || true);
                   const doneCount = slot.childIds.filter(cid => childStatus(cid, date, briefings, attendance, draftIndex) === "completed").length;
+                  const pausedCount = slot.childIds.filter(cid => childById[cid] && findPause(pauses, cid, date)).length;
                   return (
                     <div key={slot.id} className="border-b border-slate-50 last:border-b-0">
                       <button onClick={() => toggleSlot(slot.id)} className="w-full flex items-center justify-between px-4 py-2 text-sm hover:bg-slate-50">
@@ -3957,7 +3996,7 @@ function ScheduleTree({ schedule, children, teachers = [], classFilter, briefing
                           <ChevronRight className={`w-3.5 h-3.5 text-slate-300 transition-transform ${open ? "rotate-90" : ""}`} />
                           {day} {slot.name} <span className="text-[11px] text-slate-400">{slot.startTime}-{slot.endTime}</span>
                         </span>
-                        <span className="text-[11px] text-slate-400">{doneCount}/{slot.childIds.length}명 완료</span>
+                        <span className="text-[11px] text-slate-400">{doneCount}/{slot.childIds.length}명 완료{pausedCount > 0 ? ` · 휴강 ${pausedCount}` : ""}</span>
                       </button>
                       {open && (
                         <div className="pb-1">
@@ -3966,10 +4005,11 @@ function ScheduleTree({ schedule, children, teachers = [], classFilter, briefing
                             const c = childById[cid]; if (!c) return null;
                             const st = childStatus(cid, date, briefings, attendance, draftIndex);
                             const selected = selectedChildId === cid;
+                            const paused = !!findPause(pauses, cid, date);
                             return (
-                              <button key={cid} onClick={() => onSelect(c, slot)} className={`w-full flex items-center justify-between pl-10 pr-4 py-2 text-sm ${selected ? "bg-blue-900 text-white" : "hover:bg-slate-50 text-slate-700"}`}>
+                              <button key={cid} onClick={() => onSelect(c, slot)} className={`w-full flex items-center justify-between pl-10 pr-4 py-2 text-sm ${selected ? "bg-blue-900 text-white" : paused ? "bg-slate-50 hover:bg-slate-100 text-slate-400" : "hover:bg-slate-50 text-slate-700"}`}>
                                 <span>{c.name} <span className={selected ? "text-blue-200" : "text-slate-400"}>{c.age}</span></span>
-                                <StatusIcon status={st} />
+                                {paused ? <span className={`text-[11px] px-2 py-0.5 rounded-full ${selected ? "bg-white/20 text-white" : "bg-slate-200 text-slate-500"}`}>휴강</span> : <StatusIcon status={st} />}
                               </button>
                             );
                           })}
@@ -3990,7 +4030,7 @@ function ScheduleTree({ schedule, children, teachers = [], classFilter, briefing
   );
 }
 
-function DailyBriefingPanel({ child, slot, date, setDate, briefings, references, deepBriefings, testMode, onSubmit, onDelete, onSaveDraft, onMarkAbsent, onCancelSlot, onSaveFocusedDeep, onUpdateChild, goToChild, allBriefingsForChild, notify, onBack, isMobile, setSelectedDeepId, setView }) {
+function DailyBriefingPanel({ attendance, savedAttendance, pauses, onStartPause, onUpdatePause, onEndPause, onUndoAttendance, child, slot, date, setDate, briefings, references, deepBriefings, testMode, onSubmit, onDelete, onSaveDraft, onMarkAbsent, onCancelSlot, onSaveFocusedDeep, onUpdateChild, goToChild, allBriefingsForChild, notify, onBack, isMobile, setSelectedDeepId, setView }) {
   const [isMakeup, setIsMakeup] = useState(false);
   const draftKey = `draft:${child.id}:${date}:${isMakeup ? "makeup" : "regular"}`;
   const existing = briefings.find(b => b.childId === child.id && b.date === date && b.status === "completed" && !!b.isMakeup === isMakeup);
@@ -4020,6 +4060,24 @@ function DailyBriefingPanel({ child, slot, date, setDate, briefings, references,
   const [parentDraft, setParentDraft] = useState("");
   const focusedDocRef = useRef(null);
   const timer = useRef(null);
+  // 아이별 휴강: 이 날짜가 휴강 기간이면 작성란을 잠급니다 (지난 기록은 그대로 볼 수 있음)
+  const pause = findPause(pauses, child.id, date);
+  const upcomingPause = pause ? null : (pauses || []).find(p => p.childId === child.id && !p.closed && p.start > date);
+  const dayAttendance = (savedAttendance || []).find(a => a.childId === child.id && a.date === date);
+  const [pauseForm, setPauseForm] = useState(null); // { start, end } | null
+  const [pauseBusy, setPauseBusy] = useState(false);
+  useEffect(() => { setPauseForm(null); }, [child.id, date]);
+  const runPause = async (fn) => { setPauseBusy(true); const ok = await fn(); setPauseBusy(false); return ok; };
+  const applyPause = async () => {
+    if (!pauseForm.start) { notify("휴강 시작일을 입력해주세요.", "error"); return; }
+    if (pauseForm.end && pauseForm.end < pauseForm.start) { notify("예정 종료일이 시작일보다 빠릅니다.", "error"); return; }
+    clearTimeout(timer.current);
+    if (await runPause(() => onStartPause(child, pauseForm.start, pauseForm.end))) setPauseForm(null);
+  };
+  const releasePause = () => {
+    if (!confirm(`${child.name} 학생의 휴강을 ${formatDate(date)}부터 해제할까요?\n이 날짜부터 브리핑을 쓸 수 있습니다.${date > pause.start ? "\n그 전 기간은 휴강으로 남습니다." : ""}`)) return;
+    runPause(() => onEndPause(child, pause.id, date));
+  };
 
   // 아이나 날짜가 바뀌면 보충수업 선택은 항상 기본(일반 기록)으로 되돌립니다.
   useEffect(() => {
@@ -4051,6 +4109,7 @@ function DailyBriefingPanel({ child, slot, date, setDate, briefings, references,
   };
 
   const complete = async () => {
+    if (pause) { notify("휴강 중에는 작성할 수 없습니다. 휴강 체크를 먼저 풀어주세요.", "error"); return; }
     if (!form.topic) { notify("수업 주제를 입력해주세요.", "error"); return; }
     setCompleting(true);
     let parentSummary = existing?.parentSummary || "";
@@ -4084,6 +4143,9 @@ function DailyBriefingPanel({ child, slot, date, setDate, briefings, references,
   // 날짜를 잘못 기록했을 때, 새 기록을 만드는 대신 "이미 완료된 기록 자체"의 날짜를
   // 고쳐서 같은 기록을 그대로 새 날짜로 옮깁니다 (중복 생성 방지).
   const changeRecordDate = async (newDate) => {
+    // 휴강 중에는 기록 날짜를 옮기지 않고, 보는 날짜만 바꿉니다.
+    if (pause) { if (newDate) setDate(newDate); return; }
+    if (existing && findPause(pauses, child.id, newDate)) { notify("그 날짜는 휴강 기간이라 기록을 옮길 수 없습니다.", "error"); return; }
     if (existing && newDate !== date) {
       await onSubmit({ ...existing, date: newDate, week: weekLabel(newDate), updatedAt: new Date().toISOString() });
       notify(`기록 날짜를 ${formatDate(newDate)}로 수정했습니다.`);
@@ -4281,7 +4343,7 @@ function DailyBriefingPanel({ child, slot, date, setDate, briefings, references,
           <div className="flex items-baseline gap-2"><span className="text-[11px] text-slate-400">나이</span><span className="font-semibold text-slate-800">{child.age}세</span></div>
           <div className="flex items-baseline gap-2"><span className="text-[11px] text-slate-400">담당 교사</span><span className="font-semibold text-slate-800">{slot.teacher} 선생님</span></div>
           <div className="flex items-baseline gap-2">
-            <span className="text-[11px] text-slate-400">수업일{existing ? " (수정 가능)" : ""}</span>
+            <span className="text-[11px] text-slate-400">수업일{existing && !pause ? " (수정 가능)" : ""}</span>
             <input type="date" value={date} onChange={e => changeRecordDate(e.target.value)} className="font-semibold text-slate-800 border-0 p-0 focus:ring-0 text-sm w-auto" />
           </div>
           <div className="flex items-baseline gap-2"><span className="text-[11px] text-slate-400">수업 주차</span><span className="font-semibold text-slate-800">{weekLabel(date)}</span></div>
@@ -4290,14 +4352,52 @@ function DailyBriefingPanel({ child, slot, date, setDate, briefings, references,
             <input type="checkbox" checked={isMakeup} onChange={e => setIsMakeup(e.target.checked)} className="accent-amber-600" />
             보충수업 (같은 날짜 추가 기록)
           </label>
+          <label className={`flex items-center gap-1.5 text-xs font-medium rounded-lg px-2.5 py-1.5 cursor-pointer border ${pause ? "bg-slate-700 border-slate-700 text-white" : "bg-white border-slate-200 text-slate-500"}`}>
+            <input type="checkbox" checked={!!pause || !!pauseForm} disabled={pauseBusy} className="accent-slate-600"
+              onChange={() => { if (pause) releasePause(); else setPauseForm(pauseForm ? null : { start: date, end: "" }); }} />
+            {pause ? "휴강 중" : "휴강"}
+          </label>
         </div>
+        {pauseForm && !pause && (
+          <div className="mb-4 -mt-2 bg-slate-50 border border-slate-200 rounded-lg px-3 py-3 text-xs text-slate-600">
+            <div className="flex flex-wrap items-end gap-3">
+              <label className="flex flex-col gap-1">휴강 시작일
+                <input type="date" value={pauseForm.start} onChange={e => setPauseForm(f => ({ ...f, start: e.target.value }))} className="border border-slate-200 rounded-lg px-2 py-1.5 text-sm bg-white" />
+              </label>
+              <label className="flex flex-col gap-1">예정 종료일 (선택)
+                <input type="date" value={pauseForm.end} min={pauseForm.start} onChange={e => setPauseForm(f => ({ ...f, end: e.target.value }))} className="border border-slate-200 rounded-lg px-2 py-1.5 text-sm bg-white" />
+              </label>
+              <button onClick={applyPause} disabled={pauseBusy} className="bg-slate-700 text-white font-medium px-4 py-2 rounded-lg hover:bg-slate-800 disabled:opacity-50">휴강 적용</button>
+              <button onClick={() => setPauseForm(null)} className="text-slate-500 px-2 py-2 hover:underline">취소</button>
+            </div>
+            <p className="mt-2 text-slate-500">예정 종료일이 지나도 체크를 풀 때까지 휴강으로 처리됩니다.</p>
+          </div>
+        )}
+        {upcomingPause && !pauseForm && (
+          <div className="mb-4 -mt-2 text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 flex items-center justify-between gap-2 flex-wrap">
+            <span>{formatDate(upcomingPause.start)}부터 휴강 예정입니다.</span>
+            <button disabled={pauseBusy} onClick={() => { if (confirm("예정된 휴강을 취소할까요?")) runPause(() => onEndPause(child, upcomingPause.id, upcomingPause.start)); }} className="text-slate-600 font-medium hover:underline">예정 취소</button>
+          </div>
+        )}
+        {pause && (
+          <div className="mb-4 -mt-2 text-xs text-slate-600 bg-slate-100 border border-slate-300 rounded-lg px-3 py-2.5 space-y-1.5">
+            <div className="flex items-center gap-1.5 font-medium text-slate-700"><CalendarOff className="w-3.5 h-3.5" /> {pause.closed ? `휴강 기간입니다 (${formatDate(pause.start)} ~ ${formatDate(pause.end)})` : `${formatDate(pause.start)}부터 휴강 중입니다`}</div>
+            {!pause.closed && (
+              <label className="flex items-center gap-2 flex-wrap">예정 종료일
+                <input type="date" value={pause.end || ""} min={pause.start} disabled={pauseBusy} onChange={e => { const v = e.target.value; if (v && v < pause.start) return; runPause(() => onUpdatePause(pause.id, v)); }} className="border border-slate-300 rounded-lg px-2 py-1 bg-white" />
+                {pause.end && pause.end < todayISO() && <span className="text-red-600 font-medium">예정 종료일이 지났습니다. 다시 나오면 휴강 체크를 풀어주세요.</span>}
+              </label>
+            )}
+            <p>브리핑을 쓰려면 위의 휴강 체크를 풀어주세요. 지난 기록은 아래 타임라인에서 볼 수 있습니다.</p>
+          </div>
+        )}
         {isMakeup && (
           <div className="mb-4 -mt-2 text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 flex items-center justify-between gap-2 flex-wrap">
             <span>
               보충수업 기록을 작성하고 있습니다. {date} 날짜에 이미 있는 일반 수업기록과 별개로 저장됩니다.
               {hasMakeupForDate && !existing && " (참고: 해당 날짜에 다른 보충수업 기록이 이미 있다면 아래에서 함께 확인할 수 있어요.)"}
             </span>
-            {existing && (
+            {existing && !pause && (
               <button onClick={toggleExistingMakeup} className="shrink-0 flex items-center gap-1 text-amber-800 font-medium hover:underline">
                 <Edit2 className="w-3 h-3" /> 이 기록을 일반 수업기록으로 전환 (내용 유지)
               </button>
@@ -4309,7 +4409,7 @@ function DailyBriefingPanel({ child, slot, date, setDate, briefings, references,
             이 날짜에는 보충수업 기록도 함께 있습니다. 아래 타임라인에서 확인할 수 있어요.
           </div>
         )}
-        {!isMakeup && existing && (
+        {!isMakeup && existing && !pause && (
           <div className="mb-4 -mt-2 text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 flex items-center justify-between gap-2 flex-wrap">
             <span>이미 작성된 기록입니다. 사실은 이 기록이 보충수업 기록이었다면 아래 버튼으로 내용을 그대로 유지한 채 전환할 수 있어요.</span>
             <button onClick={toggleExistingMakeup} className="shrink-0 flex items-center gap-1 text-blue-900 font-medium hover:underline">
@@ -4337,7 +4437,8 @@ function DailyBriefingPanel({ child, slot, date, setDate, briefings, references,
                 <p className="text-xs text-slate-400 mt-1">이전 수업 기록과 집중브리핑을 종합한 요약이 아직 없습니다. "요약 생성"을 눌러 만들어보세요.</p>
               )}
             </div>
-            <div><label className="text-xs text-slate-500">수업 주제</label><input value={form.topic} onChange={e => set("topic", e.target.value)} placeholder="예) 찰흙으로 동물 만들기" className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm mt-1" /></div>
+            <fieldset disabled={!!pause} style={{ minWidth: 0, border: 0, margin: 0, padding: pause ? 12 : 0, ...(pause ? { background: "#e2e8f0", borderRadius: 8, opacity: 0.65, cursor: "not-allowed" } : {}) }} className="space-y-4">
+            <div><label className="text-xs text-slate-500">수업 주제</label><input value={form.topic} onChange={e => set("topic", e.target.value)} placeholder={pause ? "휴강 중" : "예) 찰흙으로 동물 만들기"} className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm mt-1" /></div>
             <div><label className="text-xs text-slate-500 font-medium">교사 종합 브리핑</label><AutoTextarea value={form.teacherSummary} onChange={e => set("teacherSummary", e.target.value)} /></div>
             {[
               ["antecedent", "선행사건 (그 행동 직전에 무엇이 있었는가?)", "예) 어려운 작업을 제시함 / 교사가 다른 아이를 칭찬함 / 친구가 재료를 가져감 / 수업 종료시간을 안내함"],
@@ -4346,17 +4447,22 @@ function DailyBriefingPanel({ child, slot, date, setDate, briefings, references,
             ].map(([k, label, ph]) => (
               <div key={k}><label className="text-xs text-slate-500 font-medium">{label}</label><AutoTextarea value={form[k]} onChange={e => set(k, e.target.value)} placeholder={ph} /></div>
             ))}
+            </fieldset>
           </div>
         )}
 
         <div className="flex items-center justify-between mt-4 pt-3 border-t border-slate-100 flex-wrap gap-2">
           <span className="text-[11px] text-slate-400 flex items-center gap-1">{savedNote && <><Save className="w-3 h-3" />{savedNote}</>}</span>
           <div className="flex gap-2 flex-wrap">
-            <button onClick={loadRecent} className="flex items-center gap-1 text-xs text-slate-500 border border-slate-200 rounded-lg px-3 py-1.5 hover:bg-slate-50"><History className="w-3.5 h-3.5" /> 최근 기록 불러오기</button>
+            <button onClick={loadRecent} disabled={!!pause} className="disabled:opacity-40 flex items-center gap-1 text-xs text-slate-500 border border-slate-200 rounded-lg px-3 py-1.5 hover:bg-slate-50"><History className="w-3.5 h-3.5" /> 최근 기록 불러오기</button>
             <button onClick={openPicker} className="flex items-center gap-1 text-xs text-amber-700 border border-amber-200 bg-amber-50 rounded-lg px-3 py-1.5 hover:bg-amber-100"><Sparkles className="w-3.5 h-3.5" /> 집중브리핑 작성하기</button>
-            <button onClick={() => { if (confirm(`${child.name} 학생을 오늘(${date}) 결석 처리할까요?`)) onMarkAbsent(child.id, date, slot); }} className="flex items-center gap-1 text-xs text-slate-500 border border-slate-200 rounded-lg px-3 py-1.5 hover:bg-slate-50"><UserX className="w-3.5 h-3.5" /> 결석 처리</button>
-            <button onClick={saveManual} className="flex items-center gap-1 text-xs text-slate-600 border border-slate-200 rounded-lg px-3 py-1.5 hover:bg-slate-50"><Save className="w-3.5 h-3.5" /> 임시 저장</button>
-            <button onClick={complete} disabled={completing} className="flex items-center gap-1.5 bg-blue-900 text-white text-xs font-medium px-4 py-1.5 rounded-lg hover:bg-blue-800 disabled:opacity-50">
+            {dayAttendance ? (
+              <button disabled={!!pause} onClick={() => { const label = dayAttendance.type === "absent" ? "결석" : "휴강"; if (confirm(`${child.name} 학생의 ${date} ${label} 처리를 취소할까요?`)) onUndoAttendance(child.id, date); }} className="flex items-center gap-1 text-xs text-red-600 border border-red-200 rounded-lg px-3 py-1.5 hover:bg-red-50 disabled:opacity-40"><UserX className="w-3.5 h-3.5" /> {dayAttendance.type === "absent" ? "결석 취소" : "휴강 취소"}</button>
+            ) : (
+              <button disabled={!!pause} onClick={() => { if (confirm(`${child.name} 학생을 ${date} 결석 처리할까요?`)) onMarkAbsent(child.id, date, slot); }} className="flex items-center gap-1 text-xs text-slate-500 border border-slate-200 rounded-lg px-3 py-1.5 hover:bg-slate-50 disabled:opacity-40"><UserX className="w-3.5 h-3.5" /> 결석 처리</button>
+            )}
+            <button onClick={saveManual} disabled={!!pause} className="disabled:opacity-40 flex items-center gap-1 text-xs text-slate-600 border border-slate-200 rounded-lg px-3 py-1.5 hover:bg-slate-50"><Save className="w-3.5 h-3.5" /> 임시 저장</button>
+            <button onClick={complete} disabled={completing || !!pause} className="flex items-center gap-1.5 bg-blue-900 text-white text-xs font-medium px-4 py-1.5 rounded-lg hover:bg-blue-800 disabled:opacity-50">
               {completing ? <><Loader2 className="w-3.5 h-3.5 animate-spin" /> 학부모용 글 생성 중...</> : <><CheckCircle2 className="w-3.5 h-3.5" /> 작성 완료 처리</>}
             </button>
           </div>
@@ -4364,7 +4470,7 @@ function DailyBriefingPanel({ child, slot, date, setDate, briefings, references,
       </div>
 
       <div className="flex flex-wrap gap-2">
-        <button onClick={() => { const unwritten = slot.childIds.find(cid => cid !== child.id && childStatus(cid, date, briefings, [], {}) !== "completed"); if (unwritten) goToChild(unwritten, slot); else notify("같은 교시에 미작성 아이가 없습니다."); }}
+        <button onClick={() => { const unwritten = slot.childIds.find(cid => cid !== child.id && !["completed", "absent", "cancelled"].includes(childStatus(cid, date, briefings, attendance, {})) && !findPause(pauses, cid, date)); if (unwritten) goToChild(unwritten, slot); else notify("같은 교시에 미작성 아이가 없습니다."); }}
           className="flex items-center gap-1.5 text-sm text-slate-600 border border-slate-200 rounded-lg px-3 py-2 hover:bg-slate-50"><SkipForward className="w-4 h-4" /> 같은 교시 미작성 아이 확인</button>
         <button onClick={() => { if (confirm(`${slot.day} ${slot.name} 전체를 ${date} 휴강 처리할까요?`)) onCancelSlot(slot); }} className="flex items-center gap-1.5 text-sm text-slate-600 border border-slate-200 rounded-lg px-3 py-2 hover:bg-slate-50"><CalendarOff className="w-4 h-4" /> 교시 전체 휴강 처리</button>
         <button onClick={() => setView("deepList")} className="flex items-center gap-1.5 text-sm text-amber-700 border border-amber-200 bg-amber-50 rounded-lg px-3 py-2 hover:bg-amber-100"><FolderOpen className="w-4 h-4" /> 집중브리핑 모아보기</button>
@@ -4847,7 +4953,7 @@ function BriefingSearchBox({ children, briefings, deepBriefings, onOpenChild }) 
   );
 }
 
-function ScheduleView({ schedule, children, teachers, classFilter, briefings, attendance, draftIndex, deepBriefings, role, teacherName, testMode, references, onSubmitBriefing, onDeleteBriefing, onSaveDraftIndex, onMarkAbsent, onCancelSlot, onSaveSchedule, onSaveFocusedDeep, onUpdateChild, target, clearTarget, notify, isMobile, setSelectedDeepId, setSelectedChildId, setView }) {
+function ScheduleView({ savedAttendance, pauses, onStartPause, onUpdatePause, onEndPause, onUndoAttendance, schedule, children, teachers, classFilter, briefings, attendance, draftIndex, deepBriefings, role, teacherName, testMode, references, onSubmitBriefing, onDeleteBriefing, onSaveDraftIndex, onMarkAbsent, onCancelSlot, onSaveSchedule, onSaveFocusedDeep, onUpdateChild, target, clearTarget, notify, isMobile, setSelectedDeepId, setSelectedChildId, setView }) {
   const [date, setDate] = useState(todayISO());
   const [selected, setSelected] = useState(null); // {child, slot}
   const [showManager, setShowManager] = useState(false);
@@ -4857,7 +4963,7 @@ function ScheduleView({ schedule, children, teachers, classFilter, briefings, at
     if (target) {
       const slot = schedule.find(s => s.id === target.slotId);
       if (slot && slot.childIds.length) {
-        const cid = target.childId || slot.childIds.find(id => childStatus(id, date, briefings, attendance, draftIndex) !== "completed") || slot.childIds[0];
+        const cid = target.childId || slot.childIds.find(id => !["completed", "absent", "cancelled"].includes(childStatus(id, date, briefings, attendance, draftIndex))) || slot.childIds[0];
         const c = children.find(ch => ch.id === cid);
         if (c) { setSelected({ child: c, slot }); setMobileShowForm(true); }
       }
@@ -4888,6 +4994,7 @@ function ScheduleView({ schedule, children, teachers, classFilter, briefings, at
       <div style={gridStyle} className={isMobile ? "flex flex-col gap-4" : ""}>
         <div style={isMobile ? {} : { minWidth: 0 }} className={isMobile && mobileShowForm ? "hidden" : "block"}>
           <ScheduleTree
+            pauses={pauses}
             schedule={schedule} children={children} teachers={teachers} classFilter={classFilter} briefings={briefings} attendance={attendance} draftIndex={draftIndex}
             role={role} teacherName={teacherName} date={date}
             selectedChildId={selected?.child.id}
@@ -4902,6 +5009,8 @@ function ScheduleView({ schedule, children, teachers, classFilter, briefings, at
         <div style={{ minWidth: 0 }} className={isMobile && !mobileShowForm ? "hidden" : "block"}>
           {selected ? (
             <DailyBriefingPanel
+              attendance={attendance} savedAttendance={savedAttendance} pauses={pauses}
+              onStartPause={onStartPause} onUpdatePause={onUpdatePause} onEndPause={onEndPause} onUndoAttendance={onUndoAttendance}
               child={children.find(c => c.id === selected.child.id) || selected.child} slot={selected.slot} date={date} setDate={setDate}
               briefings={briefings} references={references} deepBriefings={deepBriefings} testMode={testMode}
               allBriefingsForChild={briefings.filter(b => b.childId === selected.child.id)}
@@ -4944,10 +5053,13 @@ function App() {
   const [session, setSession] = useState(null);
   const [showChangePassword, setShowChangePassword] = useState(false);
   const [briefings, setBriefings] = useState([]);
-  const [attendance, setAttendance] = useState([]);
+  const [savedAttendance, setAttendance] = useState([]); // 서버에 저장된 결석·교시 휴강
+  const [pauses, setPauses] = useState([]); // 아이별 휴강
   const [deepBriefings, setDeepBriefings] = useState([]);
   const [references, setReferences] = useState([]);
   const [draftIndex, setDraftIndex] = useState({});
+  // 화면 전체에서 쓰는 출결 = 아이별 휴강을 펼친 것 + 저장된 출결
+  const attendance = React.useMemo(() => [...expandPauses(pauses, schedule, briefings), ...savedAttendance], [pauses, schedule, briefings, savedAttendance]);
 
   const [view, setView] = useState("dashboard");
   const [selectedChildId, setSelectedChildId] = useState(null);
@@ -4986,7 +5098,8 @@ function App() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  const notify = (msg, type = "info") => { setToast({ msg, type }); setTimeout(() => setToast({ msg: "", type: "info" }), type === "error" ? 8000 : 3000); };
+  const toastTimer = useRef(null);
+  const notify = (msg, type = "info") => { clearTimeout(toastTimer.current); setToast({ msg, type }); toastTimer.current = setTimeout(() => setToast({ msg: "", type: "info" }), type === "error" ? 8000 : 3000); };
 
   // 공유 데이터(Supabase)를 다시 불러와 화면에 반영합니다.
   // isInitial=true일 때만 "최초 1회 시드/마이그레이션" 로직을 실행합니다.
@@ -5085,7 +5198,7 @@ function App() {
     // loadKeyStrict를 써서, 서버 오류가 나면 Promise.all이 실패로 넘어가
     // 아래 setXxx가 아예 실행되지 않고(=화면이 그대로 유지되고) catch로 갑니다.
     try {
-      const [tc, c, sc, b, at, d, r, ac, di, ms] = await Promise.all([
+      const [tc, c, sc, b, at, d, r, ac, di, ms, ps] = await Promise.all([
         loadKeyStrict("app_teachers"),
         loadKeyStrict("app_children"),
         loadKeyStrict("app_schedule"),
@@ -5096,10 +5209,11 @@ function App() {
         loadKeyStrict("app_accounts"),
         loadKeyStrict("app_draftindex"),
         loadKeyStrict("app_monthlystars"),
+        loadKeyStrict("app_pauses"),
       ]);
 
       setTeachers(tc ?? []); setChildren(c ?? []); setSchedule(sc ?? []); setBriefings(b ?? []); setAttendance(at ?? []);
-      setDeepBriefings(d ?? []); setReferences(r ?? []); setDraftIndex(di ?? {}); setMonthlyStars(ms ?? []);
+      setDeepBriefings(d ?? []); setReferences(r ?? []); setDraftIndex(di ?? {}); setMonthlyStars(ms ?? []); setPauses(ps ?? []);
 
       // 계정 목록이 진짜로 비어있다면(방금 시드 저장이 안 됐거나 네트워크 문제) 화면이라도
       // 계정 목록을 못 가져왔을 때는(일시적 오류일 수 있음) 화면이라도 로그인 가능하도록
@@ -5174,7 +5288,20 @@ function App() {
   const updateChildren = (next) => { setChildren(next); saveKey("app_children", next); };
   const updateSchedule = (next) => { setSchedule(next); saveKey("app_schedule", next); };
   const updateBriefings = (next) => { setBriefings(next); saveKey("app_briefings", next); };
-  const updateAttendance = (next) => { setAttendance(next); saveKey("app_attendance", next); };
+  // 결석·휴강은 저장 직전에 서버의 최신 목록을 다시 읽어 거기에 반영합니다.
+  // (다른 선생님이 방금 저장한 내용을 덮어쓰지 않기 위해서입니다)
+  const mutateList = async (key, setter, fn) => {
+    try {
+      const next = fn((await loadKeyStrict(key)) ?? []);
+      await saveKeyStrict(key, next);
+      setter(next);
+      return true;
+    } catch (e) {
+      console.error("출결 저장 실패", key, e);
+      notify("저장하지 못했습니다. 인터넷 연결을 확인하고 다시 눌러주세요.", "error");
+      return false;
+    }
+  };
   const updateDeep = (next) => { setDeepBriefings(next); saveKey("app_deepbriefings", next); };
   const updateRefs = (next) => { setReferences(next); saveKey("app_references", next); };
   const updateDraftIndex = (next) => { setDraftIndex(next); saveKey("app_draftindex", next); };
@@ -5309,14 +5436,40 @@ function App() {
     if (has) next[key] = true; else delete next[key];
     updateDraftIndex(next);
   };
-  const markAbsent = (childId, date, slot) => {
-    updateAttendance([...attendance, { id: uid(), childId, date, day: slot.day, slotId: slot.id, type: "absent", createdAt: new Date().toISOString() }]);
-    notify("결석 처리되었습니다.");
+  const markAbsent = async (childId, date, slot) => {
+    const ok = await mutateList("app_attendance", setAttendance, list => list.some(a => a.childId === childId && a.date === date) ? list
+      : [...list, { id: uid(), childId, date, day: slot.day, slotId: slot.id, type: "absent", createdAt: new Date().toISOString() }]);
+    if (ok) notify("결석 처리되었습니다.");
   };
-  const cancelSlot = (slot, date) => {
+  const undoAttendance = async (childId, date) => {
+    const ok = await mutateList("app_attendance", setAttendance, list => list.filter(a => !(a.childId === childId && a.date === date)));
+    if (ok) notify("취소했습니다.");
+  };
+  const cancelSlot = async (slot, date) => {
     const events = slot.childIds.map(cid => ({ id: uid(), childId: cid, date, day: slot.day, slotId: slot.id, type: "cancelled", createdAt: new Date().toISOString() }));
-    updateAttendance([...attendance, ...events]);
-    notify("해당 교시를 휴강 처리했습니다.");
+    const ok = await mutateList("app_attendance", setAttendance, list => [...list, ...events.filter(e => !list.some(a => a.childId === e.childId && a.date === e.date))]);
+    if (ok) notify("해당 교시를 휴강 처리했습니다.");
+  };
+
+  // 아이별 휴강 시작 / 예정 종료일 수정 / 해제
+  const startPause = async (child, start, end) => {
+    const now = new Date().toISOString();
+    const ok = await mutateList("app_pauses", setPauses, list => [
+      // 새 휴강은 해제할 때까지 이어지므로, 그 뒤에 잡혀 있던 같은 아이의 휴강은 여기에 합칩니다.
+      ...list.filter(p => !(p.childId === child.id && p.start >= start)),
+      { id: uid(), childId: child.id, start, end: end || "", closed: false, createdAt: now, updatedAt: now },
+    ]);
+    if (ok) notify(`${child.name} 학생을 ${formatDate(start)}부터 휴강 처리했습니다.`);
+    return ok;
+  };
+  const updatePause = (pauseId, end) => mutateList("app_pauses", setPauses, list => list.map(p => p.id === pauseId ? { ...p, end, updatedAt: new Date().toISOString() } : p));
+  const endPause = async (child, pauseId, date) => {
+    const ok = await mutateList("app_pauses", setPauses, list => list.flatMap(p => {
+      if (p.id !== pauseId) return [p];
+      return date <= p.start ? [] : [{ ...p, end: addDays(date, -1), closed: true, updatedAt: new Date().toISOString() }];
+    }));
+    if (ok) notify(`${child.name} 학생의 휴강을 해제했습니다.`);
+    return ok;
   };
 
   const addReference = (r) => updateRefs([...references, r]);
@@ -5417,6 +5570,8 @@ function App() {
               onSaveDraftIndex={setDraftFlag}
               onMarkAbsent={markAbsent}
               onCancelSlot={cancelSlot}
+              savedAttendance={savedAttendance} pauses={pauses}
+              onStartPause={startPause} onUpdatePause={updatePause} onEndPause={endPause} onUndoAttendance={undoAttendance}
               onSaveSchedule={updateSchedule}
               onSaveFocusedDeep={saveFocusedDeepBriefing}
               onUpdateChild={editChild}
@@ -5440,6 +5595,7 @@ function App() {
           )}
           {view === "childDetail" && selectedChild && (
             <ChildDetail
+              pauses={pauses}
               child={selectedChild} schedule={schedule} teachers={teachers} briefings={briefings} deepBriefings={deepBriefings} role={role} generating={generating}
               onUpdateChild={editChild} onWithdrawChild={withdrawChild} onReinstateChild={reinstateChild}
               onAddBriefing={addBriefing} onUpdateBriefing={editBriefing} onDeleteBriefing={deleteBriefing}
